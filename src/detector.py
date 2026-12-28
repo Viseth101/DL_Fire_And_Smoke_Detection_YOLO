@@ -42,6 +42,8 @@ class LatestFrameCapture:
         self._stop_event = threading.Event()
         self.new_frame_event = threading.Event()
         self._thread = None
+        self.reconnects = 0  # bumped by the capture thread each time a lost camera returns
+        self.camera_lost = False
 
         if self.is_live:
             self.ret, self.frame = self.cap.read()
@@ -66,11 +68,15 @@ class LatestFrameCapture:
     def _open(self):
         if not self.is_live:
             return cv2.VideoCapture(self.source)
-        # Bound blocking open/read; backends without support ignore these params.
-        cap = cv2.VideoCapture(self.source, cv2.CAP_ANY, [
-            cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, self.TIMEOUT_MSEC,
-            cv2.CAP_PROP_READ_TIMEOUT_MSEC, self.TIMEOUT_MSEC,
-        ])
+        if isinstance(self.source, str):
+            # Bound blocking open/read for URL streams. Webcams get no params: some
+            # backends refuse to open when given params they do not support.
+            cap = cv2.VideoCapture(self.source, cv2.CAP_ANY, [
+                cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, self.TIMEOUT_MSEC,
+                cv2.CAP_PROP_READ_TIMEOUT_MSEC, self.TIMEOUT_MSEC,
+            ])
+        else:
+            cap = cv2.VideoCapture(self.source)
         cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
         return cap
 
@@ -84,6 +90,8 @@ class LatestFrameCapture:
                 if attempt:
                     print(f"Camera back: {name} (after {attempt} retries)")
                     attempt = 0
+                    self.reconnects += 1  # before the frame is published, so readers see it first
+                    self.camera_lost = False
                 last_frame_at = time.monotonic()
                 with self._lock:
                     self.ret = True
@@ -95,6 +103,7 @@ class LatestFrameCapture:
             else:
                 if not attempt:
                     print(f"Camera lost: no frame from {name} for {self.STALL_SECONDS:g}s")
+                    self.camera_lost = True
                 delay = self.RETRY_DELAYS[min(attempt, len(self.RETRY_DELAYS) - 1)]
                 attempt += 1
                 print(f"Camera retry {attempt}: reopening {name} in {delay}s")
@@ -135,9 +144,12 @@ class LatestFrameCapture:
 
     def release(self) -> None:
         self._stop_event.set()
-        if self._thread is not None:
-            self._thread.join(timeout=1.0)
-        self.cap.release()
+        if self._thread is None:
+            self.cap.release()
+            return
+        # The capture thread owns a live camera and releases it once its read() returns,
+        # so a read blocked past this join is never released underneath it.
+        self._thread.join(timeout=1.0)
 
 
 class TemporalBuffer:

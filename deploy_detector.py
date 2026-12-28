@@ -74,6 +74,15 @@ def select_source_interactively():
         print("Invalid choice, defaulting to sample_fire3.mp4.")
         return DEFAULT_VIDEO_PATH
 
+def status_line(active_hazards, camera_lost=False):
+    """Return the HUD status text and its BGR color."""
+    if camera_lost:
+        return "STATUS: CAMERA LOST - RECONNECTING", (0, 165, 255)
+    if active_hazards:
+        return f"STATUS: HAZARD CONFIRMED ({' + '.join(active_hazards)})", (0, 0, 255)
+    return "STATUS: MONITORING (CLEAR)", (0, 255, 0)
+
+
 def run_deployment(
     model_path=None,
     source=None,
@@ -179,6 +188,8 @@ def run_deployment(
     prev_time = time.perf_counter()
     infer_fps = disp_fps = 0.0
     frame_idx = 0
+    seen_reconnects = 0
+    last_frame = hud = None
 
     while cap.isOpened():
         ret, frame = cap.read()
@@ -188,10 +199,20 @@ def run_deployment(
                 break
             # Live camera is down and the capture thread is reconnecting; keep Q working meanwhile.
             if gui and gui.available:
-                gui.root.update()
-                if gui.quit_requested:
-                    break
+                if cap.camera_lost and last_frame is not None:
+                    lost_hud = [(*status_line([], camera_lost=True), 0.75, 2)] + hud[1:]
+                    if not gui.show(last_frame, lost_hud):
+                        break
+                else:
+                    gui.root.update()
+                    if gui.quit_requested:
+                        break
             continue
+
+        if cap.reconnects != seen_reconnects:
+            # Hits from before the dropout must not count toward alerts on the new connection.
+            seen_reconnects = cap.reconnects
+            temporal_buffer = TemporalBuffer(buffer_size, required_hits)
 
         frame_idx += 1
         t_infer = time.perf_counter()
@@ -255,12 +276,7 @@ def run_deployment(
             if infer_fps < target * 0.95:
                 speed_txt += " - model-limited"
 
-        if active_hazards:
-            status_str = f"STATUS: HAZARD CONFIRMED ({' + '.join(active_hazards)})"
-            status_col = (0, 0, 255)
-        else:
-            status_str = "STATUS: MONITORING (CLEAR)"
-            status_col = (0, 255, 0)
+        status_str, status_col = status_line(active_hazards)
 
         cd_rem = dispatcher.cooldown_remaining()
         cd_text = f"Alert Cooldown: {cd_rem:.0f}s" if cd_rem > 0 else "Alert System: READY"
@@ -274,6 +290,7 @@ def run_deployment(
              f"Fire({sum(temporal_buffer.fire)}/{buffer_size})", (220, 220, 220), 0.52, 1),
             (cd_text, cd_col, 0.50, 1),
         ]
+        last_frame = frame
 
         if out_writer is not None:
             rec_frame = frame.copy()
