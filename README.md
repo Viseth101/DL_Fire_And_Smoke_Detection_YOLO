@@ -10,7 +10,16 @@ incident pipeline.
 
 ## Demo
 
+### Fire and smoke detection
+
 https://github.com/user-attachments/assets/84ad2822-1722-42f9-8ddf-2abe8c3a36d7
+
+### Automatic camera reconnection
+
+When a live camera drops out, the detector notices the lost feed, reconnects on
+its own, and resumes detection without a restart.
+
+https://github.com/user-attachments/assets/64faf633-7162-4f6a-9653-5b247bf68cc4
 
 ## Why this matters
 
@@ -19,6 +28,18 @@ this project, the detector produced 1,094 false alarms (347 smoke, 747 fire) on
 clean background images in the held-out test set. A K-of-N temporal persistence filter requires a hazard to
 appear consistently across recent frames before notifying an operator, reducing
 noise without changing the model weights.
+
+## Reliability and CI/CD
+
+- **Camera dropouts:** a live camera counts as lost after 5 seconds without a
+  frame. The detector retries after 1, 2, 4, 8, 16, then every 30 seconds, and
+  clears the temporal frame history after a reconnect so detections from before
+  the dropout cannot trigger an alert.
+- **Pipeline:** every pull request runs Ruff, the 35-test pytest suite, and a
+  Docker image check that processes a sample video inside the container. Pushes
+  to `main` then publish the image to GitHub Container Registry.
+- **Image size:** CPU-only PyTorch and ONNX-only weights cut the image from
+  11.1 GB to 2.88 GB.
 
 ## 🏗️ Hybrid Edge-to-Cloud System Architecture
 
@@ -54,6 +75,8 @@ flowchart LR
 | `results/runs_summary/` | Lightweight experiment evidence                           |
 | `assets/`               | README-ready evaluation plots                             |
 | `notebooks/`            | Research, training, benchmarking, and evaluation notebook |
+| `tests/`                | Pytest suite: temporal filter, alert cooldown, reconnects |
+| `.github/workflows/`    | CI: Ruff, tests, Docker image check, and GHCR publishing  |
 
 ## Benchmark results
 
