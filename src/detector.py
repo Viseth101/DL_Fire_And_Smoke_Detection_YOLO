@@ -17,9 +17,11 @@ def redact_source(source) -> str:
     """Return the source as text with any user:password in a URL replaced by ***."""
     text = str(source)
     parts = urlsplit(text)
-    if "@" not in parts.netloc:
+    netloc = "***@" + parts.netloc.rsplit("@", 1)[1] if "@" in parts.netloc else parts.netloc
+    query = "***" if parts.query else ""  # many IP cameras take credentials as query params
+    if (netloc, query) == (parts.netloc, parts.query):
         return text
-    return urlunsplit(parts._replace(netloc="***@" + parts.netloc.rsplit("@", 1)[1]))
+    return urlunsplit(parts._replace(netloc=netloc, query=query))
 
 
 class LatestFrameCapture:
@@ -44,6 +46,7 @@ class LatestFrameCapture:
         self._thread = None
         self.reconnects = 0  # bumped by the capture thread each time a lost camera returns
         self.camera_lost = False
+        self.error = None  # set if the capture thread crashed
 
         if self.is_live:
             self.ret, self.frame = self.cap.read()
@@ -81,6 +84,14 @@ class LatestFrameCapture:
         return cap
 
     def _drain_live_stream(self) -> None:
+        try:
+            self._drain_until_stopped()
+        except Exception as exc:
+            self.error = exc  # isOpened() turns false once this thread is gone
+        finally:
+            self.cap.release()  # also covers a camera reopened after release() gave up joining
+
+    def _drain_until_stopped(self) -> None:
         name = redact_source(self.source)
         last_frame_at = time.monotonic()
         attempt = 0
@@ -113,7 +124,6 @@ class LatestFrameCapture:
                 self.cap = self._open()
                 # A failed open retries at once; an open one gets STALL_SECONDS to deliver a frame.
                 last_frame_at = time.monotonic() if self.cap.isOpened() else float("-inf")
-        self.cap.release()  # also covers a camera reopened after release() gave up joining
 
     def read(self):
         if not self.is_live:
@@ -135,8 +145,12 @@ class LatestFrameCapture:
 
     def isOpened(self) -> bool:
         if self.is_live:
-            # Stays true while reconnecting; only release() closes a live source.
-            return self._thread is not None and not self._stop_event.is_set()
+            # Stays true while reconnecting; false after release() or if the thread died.
+            return (
+                self._thread is not None
+                and self._thread.is_alive()
+                and not self._stop_event.is_set()
+            )
         return self.cap.isOpened()
 
     def get(self, prop):

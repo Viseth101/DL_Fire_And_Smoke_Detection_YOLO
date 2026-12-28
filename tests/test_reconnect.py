@@ -1,7 +1,9 @@
 """Live sources must survive a stalled connection; video files must still end normally."""
 
+import signal
 import threading
 import time
+from types import SimpleNamespace
 
 import cv2
 import numpy as np
@@ -48,6 +50,8 @@ class FakeCapture:
             return False, None
         if self.mode == "stall_after_3" and self.reads > 3:
             return False, None
+        if self.mode == "crash_after_3" and self.reads > 3:
+            raise RuntimeError("backend exploded")
         if self.mode == "file" and self.reads > FILE_FRAMES:
             return False, None
         if self.mode == "pause_once" and self.reads > 3:
@@ -77,14 +81,42 @@ class FakeCapture:
 
 
 class FakeWriter:
+    instances = []  # replaced per test by the fake_cv2 fixture
+
     def __init__(self, *args, **kwargs):
-        pass
+        self.released = False
+        FakeWriter.instances.append(self)
 
     def write(self, frame):
         pass
 
     def release(self):
+        self.released = True
+
+
+class FakeWindow:
+    """Stand-in for LiveVideoWindow that presses Q once `quit_after` frames were shown."""
+
+    def __init__(self, quit_after):
+        self.quit_after = quit_after
+        self.available = True
+        self.max_speed = False
+        self.speed = 1.0
+        self.quit_requested = False
+        self.shown = 0
+        self.closed = False
+        self.root = SimpleNamespace(update=lambda: None)
+
+    def show(self, frame, hud=None):
+        self.shown += 1
+        self.quit_requested = self.shown >= self.quit_after
+        return not self.quit_requested
+
+    def wait(self, seconds):
         pass
+
+    def close(self):
+        self.closed = True
 
 
 class FakeDetector:
@@ -117,6 +149,16 @@ class SmokeBeforeDropoutDetector(FakeDetector):
         return []
 
 
+class InterruptingDetector(FakeDetector):
+    """Simulates Ctrl+C (or SIGTERM turned into KeyboardInterrupt) on the second frame."""
+
+    def predict(self, frame):
+        super().predict(frame)
+        if len(self.seen_connections) >= 2:
+            raise KeyboardInterrupt
+        return []
+
+
 @pytest.fixture
 def fake_cv2(monkeypatch, tmp_path):
     """Patch capture/writer and output dirs; returns the list of opened connections."""
@@ -131,6 +173,8 @@ def fake_cv2(monkeypatch, tmp_path):
             mode = "pause_once"
         elif text.endswith("/block"):
             mode = "block_after_1"
+        elif text.endswith("/crash"):
+            mode = "crash_after_3"
         elif text.startswith("rtsp://"):
             mode = "stall_after_3" if number == 1 else "live"
         else:
@@ -143,6 +187,7 @@ def fake_cv2(monkeypatch, tmp_path):
     monkeypatch.setattr(LatestFrameCapture, "RETRY_DELAYS", (0.05,))
     monkeypatch.setattr(cv2, "VideoCapture", make_capture)
     monkeypatch.setattr(cv2, "VideoWriter", FakeWriter)
+    monkeypatch.setattr(FakeWriter, "instances", [])
     monkeypatch.setattr(deploy_detector, "OUTPUT_VIDEOS_DIR", tmp_path / "videos")
     monkeypatch.setattr(deploy_detector, "SAMPLE_VIDEOS_DIR", tmp_path / "samples")
     return connections
@@ -165,9 +210,11 @@ def run_with_timeout(**kwargs):
     """Run run_deployment in a daemon thread so a hang fails the test instead of blocking it."""
     outcome = {}
 
+    kwargs.setdefault("no_gui", True)
+
     def target():
         try:
-            deploy_detector.run_deployment(no_gui=True, enable_alerts=False, **kwargs)
+            deploy_detector.run_deployment(enable_alerts=False, **kwargs)
             outcome["result"] = "returned"
         except ReachedLaterConnection:
             outcome["result"] = "reached_later_connection"
@@ -213,6 +260,68 @@ def test_video_file_ends_normally_with_one_connection(fake_cv2, tmp_path):
     assert result == "returned"
     assert len(fake_cv2) == 1
     assert detector.seen_connections == [1] * FILE_FRAMES
+    assert len(FakeWriter.instances) == 1, "headless video files still record without --save"
+    assert FakeWriter.instances[0].released
+
+
+def test_live_capture_thread_crash_exits_non_zero(fake_cv2):
+    result = run_with_timeout(source="rtsp://admin:s3cret@camera.local/crash", detector=FakeDetector())
+
+    assert isinstance(result, SystemExit), f"expected SystemExit, run ended with {result!r}"
+    assert result.code not in (0, None)
+    assert "stopped unexpectedly" in str(result.code) and "backend exploded" in str(result.code)
+    assert "s3cret" not in str(result.code)
+    assert not fake_cv2[0].opened, "crashed capture thread must still release the camera"
+
+
+@pytest.mark.parametrize("save_output, writers", [(False, 0), (True, 1)])
+def test_headless_live_source_records_only_with_save(fake_cv2, save_output, writers):
+    result = run_with_timeout(
+        source=0, detector=FakeDetector(stop_on_connection=1), save_output=save_output
+    )
+
+    assert result == "reached_later_connection"
+    assert len(FakeWriter.instances) == writers
+
+
+@pytest.fixture
+def fake_window(monkeypatch):
+    """Replace the Tk window; set `.quit_after` before the run to press Q after N frames."""
+    state = SimpleNamespace(windows=[], quit_after=10_000)
+
+    def make_window(*args, **kwargs):
+        state.windows.append(FakeWindow(state.quit_after))
+        return state.windows[-1]
+
+    monkeypatch.setattr(deploy_detector, "LiveVideoWindow", make_window)
+    return state
+
+
+def test_interrupt_releases_camera_writer_and_window(fake_cv2, fake_window):
+    result = run_with_timeout(
+        source=0, detector=InterruptingDetector(), save_output=True, no_gui=False
+    )
+
+    assert isinstance(result, KeyboardInterrupt), f"run ended with {result!r}"
+    assert not fake_cv2[0].opened
+    assert FakeWriter.instances[0].released
+    assert fake_window.windows[0].closed
+
+
+def test_quit_key_exits_cleanly_and_releases_everything(fake_cv2, fake_window):
+    fake_window.quit_after = 2
+
+    result = run_with_timeout(source=0, detector=FakeDetector(), save_output=True, no_gui=False)
+
+    assert result == "returned"
+    assert not fake_cv2[0].opened
+    assert FakeWriter.instances[0].released
+    assert fake_window.windows[0].closed
+
+
+def test_sigterm_handler_takes_the_ctrl_c_path():
+    with pytest.raises(KeyboardInterrupt):
+        deploy_detector._raise_keyboard_interrupt(signal.SIGTERM, None)
 
 
 def test_release_stops_thread_during_retry_wait(fake_cv2, monkeypatch):
@@ -316,6 +425,8 @@ def test_status_line(hazards, camera_lost, expected):
         ("rtsp://admin:s3cret@10.0.0.5:554/stream", "rtsp://***@10.0.0.5:554/stream"),
         ("http://user:p@ss@cam.local/video", "http://***@cam.local/video"),
         ("rtsp://cam.local/stream", "rtsp://cam.local/stream"),
+        ("http://cam.local/video?user=admin&pwd=1234", "http://cam.local/video?***"),
+        ("rtsp://admin:s3cret@10.0.0.5/stream?token=abc", "rtsp://***@10.0.0.5/stream?***"),
         (0, "0"),
     ],
 )
