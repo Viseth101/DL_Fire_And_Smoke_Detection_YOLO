@@ -13,3 +13,5 @@ runs/
 Project/runs/
 *.pt
 !models/yolo26s_best.pt
+# Local uv lockfile (CI installs from requirements*.txt)
+uv.lock

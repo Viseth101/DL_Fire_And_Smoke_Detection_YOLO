@@ -4,6 +4,7 @@ from collections import deque
 from pathlib import Path
 import threading
 import time
+from urllib.parse import urlsplit, urlunsplit
 
 import cv2
 import numpy as np
@@ -12,15 +13,29 @@ from ultralytics import YOLO
 from .config import MODEL_ONNX_PATH, MODEL_PT_PATH
 
 
+def redact_source(source) -> str:
+    """Return the source as text with any user:password in a URL replaced by ***."""
+    text = str(source)
+    parts = urlsplit(text)
+    netloc = "***@" + parts.netloc.rsplit("@", 1)[1] if "@" in parts.netloc else parts.netloc
+    query = "***" if parts.query else ""  # many IP cameras take credentials as query params
+    if (netloc, query) == (parts.netloc, parts.query):
+        return text
+    return urlunsplit(parts._replace(netloc=netloc, query=query))
+
+
 class LatestFrameCapture:
     """Drop-in capture wrapper that drains live-stream buffers in a worker thread."""
 
     LIVE_SCHEMES = ("rtsp://", "rtmp://", "http://", "https://")
+    STALL_SECONDS = 5.0
+    RETRY_DELAYS = (1, 2, 4, 8, 16, 30)
+    TIMEOUT_MSEC = 5000
 
     def __init__(self, source):
         self.source = source
         self.is_live = self._is_live_source(source)
-        self.cap = cv2.VideoCapture(source)
+        self.cap = self._open()
         self.frame = None
         self.ret = False
         self.frame_id = 0
@@ -29,9 +44,11 @@ class LatestFrameCapture:
         self._stop_event = threading.Event()
         self.new_frame_event = threading.Event()
         self._thread = None
+        self.reconnects = 0  # bumped by the capture thread each time a lost camera returns
+        self.camera_lost = False
+        self.error = None  # set if the capture thread crashed
 
         if self.is_live:
-            self.cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
             self.ret, self.frame = self.cap.read()
             if self.ret:
                 self.frame_id = 1
@@ -51,19 +68,62 @@ class LatestFrameCapture:
     def _is_live_source(cls, source) -> bool:
         return isinstance(source, int) or str(source).lower().startswith(cls.LIVE_SCHEMES)
 
+    def _open(self):
+        if not self.is_live:
+            return cv2.VideoCapture(self.source)
+        if isinstance(self.source, str):
+            # Bound blocking open/read for URL streams. Webcams get no params: some
+            # backends refuse to open when given params they do not support.
+            cap = cv2.VideoCapture(self.source, cv2.CAP_ANY, [
+                cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, self.TIMEOUT_MSEC,
+                cv2.CAP_PROP_READ_TIMEOUT_MSEC, self.TIMEOUT_MSEC,
+            ])
+        else:
+            cap = cv2.VideoCapture(self.source)
+        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+        return cap
+
     def _drain_live_stream(self) -> None:
+        try:
+            self._drain_until_stopped()
+        except Exception as exc:
+            self.error = exc  # isOpened() turns false once this thread is gone
+        finally:
+            self.cap.release()  # also covers a camera reopened after release() gave up joining
+
+    def _drain_until_stopped(self) -> None:
+        name = redact_source(self.source)
+        last_frame_at = time.monotonic()
+        attempt = 0
         while not self._stop_event.is_set():
             ret, frame = self.cap.read()
             if ret:
+                if attempt:
+                    print(f"Camera back: {name} (after {attempt} retries)")
+                    attempt = 0
+                    self.reconnects += 1  # before the frame is published, so readers see it first
+                    self.camera_lost = False
+                last_frame_at = time.monotonic()
                 with self._lock:
                     self.ret = True
                     self.frame = frame
                     self.frame_id += 1
                 self.new_frame_event.set()
-            else:
-                with self._lock:
-                    self.ret = False
+            elif time.monotonic() - last_frame_at < self.STALL_SECONDS:
                 time.sleep(0.01)
+            else:
+                if not attempt:
+                    print(f"Camera lost: no frame from {name} for {self.STALL_SECONDS:g}s")
+                    self.camera_lost = True
+                delay = self.RETRY_DELAYS[min(attempt, len(self.RETRY_DELAYS) - 1)]
+                attempt += 1
+                print(f"Camera retry {attempt}: reopening {name} in {delay}s")
+                self.cap.release()
+                if self._stop_event.wait(delay):
+                    break
+                self.cap = self._open()
+                # A failed open retries at once; an open one gets STALL_SECONDS to deliver a frame.
+                last_frame_at = time.monotonic() if self.cap.isOpened() else float("-inf")
 
     def read(self):
         if not self.is_live:
@@ -72,7 +132,7 @@ class LatestFrameCapture:
         deadline = time.monotonic() + 0.5
         while not self._stop_event.is_set():
             with self._lock:
-                if self.ret and self.frame is not None and self.frame_id > self._last_read_id:
+                if self.frame is not None and self.frame_id > self._last_read_id:
                     self._last_read_id = self.frame_id
                     return True, self.frame.copy()
 
@@ -84,6 +144,13 @@ class LatestFrameCapture:
         return False, None
 
     def isOpened(self) -> bool:
+        if self.is_live:
+            # Stays true while reconnecting; false after release() or if the thread died.
+            return (
+                self._thread is not None
+                and self._thread.is_alive()
+                and not self._stop_event.is_set()
+            )
         return self.cap.isOpened()
 
     def get(self, prop):
@@ -91,9 +158,12 @@ class LatestFrameCapture:
 
     def release(self) -> None:
         self._stop_event.set()
-        if self._thread is not None:
-            self._thread.join(timeout=1.0)
-        self.cap.release()
+        if self._thread is None:
+            self.cap.release()
+            return
+        # The capture thread owns a live camera and releases it once its read() returns,
+        # so a read blocked past this join is never released underneath it.
+        self._thread.join(timeout=1.0)
 
 
 class TemporalBuffer:

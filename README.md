@@ -1,5 +1,7 @@
 # Edge Smoke & Fire Detection with YOLOv26s
 
+[![CI](https://github.com/Viseth101/DL_Fire_And_Smoke_Detection_YOLO/actions/workflows/ci.yml/badge.svg)](https://github.com/Viseth101/DL_Fire_And_Smoke_Detection_YOLO/actions/workflows/ci.yml)
+
 Production-oriented computer vision deployment for detecting **smoke** and **fire**
 in CCTV, drone, and edge-camera video. The project began as a university deep
 learning benchmark and is now organized as a portable inference service with an
@@ -13,8 +15,8 @@ https://github.com/user-attachments/assets/84ad2822-1722-42f9-8ddf-2abe8c3a36d7
 ## Why this matters
 
 Frame-by-frame detectors can repeatedly flag a static background artifact. In
-this project, the detector produced 1,094 static-background false alarms during
-deployment testing. A K-of-N temporal persistence filter requires a hazard to
+this project, the detector produced 1,094 false alarms (347 smoke, 747 fire) on
+clean background images in the held-out test set. A K-of-N temporal persistence filter requires a hazard to
 appear consistently across recent frames before notifying an operator, reducing
 noise without changing the model weights.
 
