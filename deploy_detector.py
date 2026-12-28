@@ -23,6 +23,7 @@ from src.detector import (
     TemporalBuffer,
     YoloDetector,
     onnx_has_cuda,
+    redact_source,
     resolve_model_path,
     select_device,
 )
@@ -101,10 +102,10 @@ def run_deployment(
             source = alt_path
 
     source = str(source) if isinstance(source, Path) else source
-    print(f"Opening video source: {source}")
+    print(f"Opening video source: {redact_source(source)}")
     cap = LatestFrameCapture(source)
     if not cap.isOpened():
-        sys.exit(f"\nError: Unable to open video source '{source}'. Check path or camera connection.")
+        sys.exit(f"\nError: Unable to open video source '{redact_source(source)}'. Check path or camera connection.")
 
     # 2. Load and warm the model only for the first session. Interactive mode
     # reuses this detector when the user selects another source.
@@ -182,8 +183,15 @@ def run_deployment(
     while cap.isOpened():
         ret, frame = cap.read()
         if not ret:
-            print("\nEnd of stream reached.")
-            break
+            if not cap.is_live:
+                print("\nEnd of stream reached.")
+                break
+            # Live camera is down and the capture thread is reconnecting; keep Q working meanwhile.
+            if gui and gui.available:
+                gui.root.update()
+                if gui.quit_requested:
+                    break
+            continue
 
         frame_idx += 1
         t_infer = time.perf_counter()
