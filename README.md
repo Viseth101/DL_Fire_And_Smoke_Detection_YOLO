@@ -134,6 +134,22 @@ Useful options:
 --no-gui              Disable the Tkinter HUD
 ```
 
+## Run with Docker
+
+Every push to `main` publishes a CPU-only image to GitHub Container Registry.
+The sample videos are not inside the image, so mount the repository's `data`
+folder:
+
+```bash
+docker pull ghcr.io/viseth101/dl_fire_and_smoke_detection_yolo:latest
+docker run --rm -v ./data:/app/data ghcr.io/viseth101/dl_fire_and_smoke_detection_yolo:latest \
+  --source data/sample_videos/sample_fire3.mp4
+```
+
+The annotated video is written to `data/outputs/videos/`. The image runs
+headless with alerts enabled, but nothing is sent unless you also pass
+`--env-file .env`. Images are also tagged with the commit SHA.
+
 ## Configuration and integrations
 
 Copy `.env.example` to `.env`. Telegram delivery requires

@@ -3,6 +3,21 @@ __pycache__/
 runs/
 Project/
 notebooks/
-data/outputs/
 .git/
 *.ipynb
+
+# Secrets: never send these to the build
+.env
+.env.*
+!.env.example
+
+# Mounted at runtime or not needed in the image
+data/
+models/*.pt
+tests/
+.github/
+assets/
+results/
+.pytest_cache/
+.ruff_cache/
+uv.lock
