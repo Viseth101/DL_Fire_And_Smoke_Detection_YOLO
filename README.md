@@ -1,6 +1,7 @@
 # Edge Smoke & Fire Detection with YOLOv26s
 
-[![CI](https://github.com/Viseth101/DL_Fire_And_Smoke_Detection_YOLO/actions/workflows/ci.yml/badge.svg)](https://github.com/Viseth101/DL_Fire_And_Smoke_Detection_YOLO/actions/workflows/ci.yml)
+[![CI/CD](https://github.com/Viseth101/DL_Fire_And_Smoke_Detection_YOLO/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Viseth101/DL_Fire_And_Smoke_Detection_YOLO/actions/workflows/ci.yml)
+[![Docker image](https://img.shields.io/badge/Docker%20image-GHCR-2496ED?logo=docker&logoColor=white)](https://github.com/Viseth101/DL_Fire_And_Smoke_Detection_YOLO/pkgs/container/dl_fire_and_smoke_detection_yolo)
 
 Production-oriented computer vision deployment for detecting **smoke** and **fire**
 in CCTV, drone, and edge-camera video. The project began as a university deep
