@@ -72,9 +72,10 @@ class LatestFrameCapture:
         if not self.is_live:
             return cv2.VideoCapture(self.source)
         if isinstance(self.source, str):
-            # Bound blocking open/read for URL streams. Webcams get no params: some
-            # backends refuse to open when given params they do not support.
-            cap = cv2.VideoCapture(self.source, cv2.CAP_ANY, [
+            # Bound blocking open/read for URL streams, on FFmpeg only: with CAP_ANY a
+            # timed-out open falls through to other backends and wastes seconds per retry.
+            # Webcams get no params: some backends refuse to open with unsupported ones.
+            cap = cv2.VideoCapture(self.source, cv2.CAP_FFMPEG, [
                 cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, self.TIMEOUT_MSEC,
                 cv2.CAP_PROP_READ_TIMEOUT_MSEC, self.TIMEOUT_MSEC,
             ])

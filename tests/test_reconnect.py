@@ -340,13 +340,18 @@ def test_release_stops_thread_during_retry_wait(fake_cv2, monkeypatch):
     assert len(fake_cv2) == 1
 
 
-def test_timeouts_are_passed_only_to_url_streams(fake_cv2):
-    for source in (0, "rtsp://camera.local/stream"):
+def test_url_streams_use_ffmpeg_with_timeouts_others_unchanged(fake_cv2, tmp_path):
+    video = tmp_path / "clip.mp4"
+    video.write_bytes(b"")
+    for source in (0, "rtsp://camera.local/stream", str(video)):
         LatestFrameCapture(source).release()
-    webcam, stream = fake_cv2
+    webcam, stream, file = fake_cv2
 
     assert webcam.open_args == ()
-    params = stream.open_args[1]
+    assert file.open_args == ()
+    # FFmpeg only: CAP_ANY would fall through to other backends after an FFmpeg timeout.
+    backend, params = stream.open_args
+    assert backend == cv2.CAP_FFMPEG
     assert cv2.CAP_PROP_OPEN_TIMEOUT_MSEC in params
     assert cv2.CAP_PROP_READ_TIMEOUT_MSEC in params
 
